@@ -215,6 +215,154 @@ To test it:
    `-mtc_landmarks 32473.1:1:landmarks.txt -mtc_subtrees subtrees.txt`.
    The demo doesn't write these files, so build them by hand from its output.
 
+## Real certificates from the DigiCert sandbox
+
+The steps above use our own demo CA. The DigiCert Labs MTC sandbox
+(https://sandbox.mtc.digicert.dev/) is an experimental public ACME CA that
+issues real MTCs for a domain you control. They're in Chrome's MTC test root
+store. This setup has been tested end to end: httpd served the sandbox MTC,
+and `s_client -mtc_cas` returned `Verify return code: 0 (ok)`.
+
+### Requirements
+
+- A public DNS name pointing at a **public** IP of the machine (private and
+  loopback addresses are refused).
+- Inbound TCP port 80 reachable for the HTTP-01 challenge. That's the only
+  challenge type: no DNS-01 and no wildcards.
+- certbot 2.6+ or lego v4 as the ACME client.
+- Certificates last **about 7 days**, so renewal has to be automated.
+
+### 1. Key and CSR (bring your own key)
+
+Use your own key and CSR (DigiCert's "Option C") for ML-DSA, or to control
+the key file yourself:
+
+```sh
+NAME=www.example.com                    # your public host name
+$OSSL genpkey -algorithm ML-DSA-65 -out $NAME-mtc.key
+$OSSL req -new -key $NAME-mtc.key -subj "/" -addext "subjectAltName=DNS:$NAME" \
+  -out $NAME-mtc.csr
+```
+
+The CSR key must not be the ACME account key.
+
+### 2. Request the certificate
+
+```sh
+sudo certbot certonly --standalone \
+  --server https://acme.mtc.digicert.dev/directory \
+  -m you@example.com --agree-tos \
+  --csr $NAME-mtc.csr --issuance-timeout 600
+```
+
+Issuance waits for the next log checkpoint, which usually takes 2 to 5
+minutes, hence the timeout. With `--csr`, certbot does **not** use
+`/etc/letsencrypt/live/`. It writes to the current directory:
+
+| File | What it is | Use |
+|------|------------|-----|
+| `0000_cert.pem` | Standalone MTC (empty subject, names in subjectAltName) | input to `generate_tai_chain`, then `SSLTAIChainFile` |
+| `0000_chain.pem` | DigiCert's MTC CA certificate (unsigned) | client `-mtc_cas`. **Never serve it.** |
+| `0000_fullchain.pem` | Both | don't use |
+
+Each new run writes `0001_…`, `0002_…` and so on. Keep each certificate with
+the key whose CSR it was issued for.
+
+### 3. Add the CERTIFICATE PROPERTIES block
+
+The sandbox certificate has no `CERTIFICATE PROPERTIES` block, and
+`SSLTAIChainFile` needs one. The trust anchor ID is the certificate's issuer:
+
+```sh
+$OSSL x509 -in 0000_cert.pem -noout -issuer
+# issuer=id-rdna-trustAnchorID=#0D08839A648C9B2D0201
+$OSSL x509 -in 0000_cert.pem -noout -issuer | sed 's/.*=#//' | awk -f tai2oid.awk
+# 52580.200109.2.1
+
+$OSSL generate_tai_chain -chain 0000_cert.pem -oid 52580.200109.2.1 -out $NAME-mtc-tai.pem
+```
+
+`tai2oid.awk` (in this directory) converts the hex relative OID, with or
+without the `0D <len>` DER header, into dotted decimal.
+
+### 4. Check that the key matches
+
+```sh
+$OSSL x509 -in $NAME-mtc-tai.pem -noout -pubkey | $OSSL pkey -pubin -outform DER | sha256sum
+$OSSL pkey -in $NAME-mtc.key -pubout -outform DER | sha256sum
+```
+
+The two hashes must be identical. If they differ, httpd fails with
+`no matching private key`.
+
+### 5. httpd
+
+```apache
+SSLCertificateFile    /path/to/classic.crt        # fallback, required
+SSLCertificateKeyFile /path/to/classic.key
+SSLTAIChainFile       /path/to/www.example.com-mtc-tai.pem
+SSLTAIKeyFile         /path/to/www.example.com-mtc.key
+```
+
+### 6. Test with s_client
+
+**Does httpd select the MTC?** Request the trust anchor without trusting
+anything:
+
+```sh
+echo Q | $OSSL s_client -connect $NAME:4444 -servername $NAME -tls1_3 \
+  -request-tais 52580.200109.2.1 2>&1 | \
+  grep -E 'issuer=|Peer signature|Verify return|Available trust anchor' -A1
+```
+
+Expected:
+
+- `issuer=id-rdna-trustAnchorID=#0D08839A648C9B2D0201`
+- `Peer signature type: mldsa65`
+- `Verify return code: 107` (no MTC CA trusted, as expected here)
+- `Available trust anchor IDs: 52580.200109.2.1`
+
+**Full verification against DigiCert's MTC CA:**
+
+```sh
+echo Q | $OSSL s_client -connect $NAME:4444 -servername $NAME -tls1_3 \
+  -mtc_cas 0000_chain.pem -no-CAfile -no-CApath -no-CAstore \
+  -verify_hostname $NAME 2>&1 | grep -E 'issuer=|Verify return' | head -3
+```
+
+Expected: `Verify return code: 0 (ok)`.
+
+Both tests must use the port of the vhost that has `SSLTAIChainFile`. Any
+other vhost sends its classic certificate, and you get
+`Verify return code: 20`.
+
+DigiCert's own server serves the same kind of certificate, so
+`sandbox.mtc.digicert.dev:443` works as a reference with the same commands.
+
+### 7. Chrome Canary
+
+1. In `chrome://flags`, enable `#verify-mtcs`, `#tls-trust-anchor-ids` and
+   `#test-root-store`, then relaunch.
+2. In `chrome://components`, select "PKI Metadata Fastpush", then "Check for
+   update", then relaunch again.
+3. Open `https://www.example.com:4444/`. DevTools, Security tab, should show
+   an ML-DSA signature or cosignature algorithm.
+
+### Landmark certificate
+
+About an hour after issuance, a smaller landmark-relative MTC is available
+from `<certUrl>/landmark` (signed ACME POST-as-GET). Neither certbot nor lego
+fetches it automatically. DigiCert's page has a `fetch-landmark.py` script
+for lego accounts. It needs its own `generate_tai_chain` run, with the
+landmark's trust anchor ID.
+
+### Renewal
+
+Every 5 days or so: rerun certbot with the same CSR, take the newest
+`NNNN_cert.pem`, run `generate_tai_chain` again, then
+`~/APACHE/bin/apachectl graceful`. Revocation, ARI and `lego renew` aren't
+supported by the sandbox.
+
 ## Troubleshooting
 
 | Symptom | Cause |
@@ -225,3 +373,5 @@ To test it:
 | `Verify return code: 111` | Cosigner quorum not met (`-mtc_cosigners` / `-mtc_cosigner_quorum` on the client) |
 | `no log supplied, see ...log_lists.html` | You ran the repository-root binary instead of `demo/` |
 | Certificates expire | The `NotAfter` dates in `my.json` (2030-12-31); otherwise use `-attime` on the client |
+| `SSL Library Error: ... no matching private key` | `SSLTAIKeyFile` holds a different key than the certificate was issued for (compare the public key hashes); with certbot `--csr`, use the `NNNN_cert.pem` issued for that CSR, not an old `live/` certificate |
+| `-mtc_cas` test gives `Verify return code: 20` | You connected to a vhost or port without `SSLTAIChainFile`, so you got the classic certificate |
