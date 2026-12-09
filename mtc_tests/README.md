@@ -239,12 +239,15 @@ the key file yourself:
 
 ```sh
 NAME=www.example.com                    # your public host name
-$OSSL genpkey -algorithm ML-DSA-65 -out $NAME-mtc.key
-$OSSL req -new -key $NAME-mtc.key -subj "/" -addext "subjectAltName=DNS:$NAME" \
-  -out $NAME-mtc.csr
+$OSSL req -newkey mldsa65 -nodes -keyout $NAME-mtc.key \
+  -subj "/CN=$NAME" -addext "subjectAltName=DNS:$NAME" -out $NAME-mtc.csr
 ```
 
-The CSR key must not be the ACME account key.
+This creates the key and the CSR together, so they always match. `-nodes`
+keeps the key unencrypted, which `SSLTAIKeyFile` requires (it has no pass
+phrase support). The sandbox ignores the subject and issues the certificate
+with an empty subject, using only the subjectAltName. The CSR key must not
+be the ACME account key.
 
 ### 2. Request the certificate
 
